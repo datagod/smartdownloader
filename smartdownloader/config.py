@@ -288,6 +288,7 @@ class Settings:
     cookies_file: str = ""
     last_url: str = ""
     url_history: list[str] = field(default_factory=list)
+    convert_output_dir: str = ""
 
     def __post_init__(self) -> None:
         if not self.video_dir:
@@ -315,6 +316,8 @@ class Settings:
         self.video_dir = os.path.abspath(os.path.expanduser(self.video_dir))
         self.transcript_dir = os.path.abspath(os.path.expanduser(self.transcript_dir))
         self.cookies_file = self.cookies_file.strip()
+        output_dir = self.convert_output_dir.strip()
+        self.convert_output_dir = os.path.abspath(os.path.expanduser(output_dir)) if output_dir else ""
         self.last_url = _as_last_url(self.last_url)
         self.url_history = _as_url_history(self.url_history)
         if self.last_url and self.last_url not in self.url_history:
@@ -360,6 +363,7 @@ class Settings:
             cookies_file=raw.get("cookies_file") if isinstance(raw.get("cookies_file"), str) else "",
             last_url=_as_last_url(raw.get("last_url")),
             url_history=_as_url_history(raw.get("url_history")),
+            convert_output_dir=_as_dir(raw.get("convert_output_dir"), ""),
         )
 
     def save(self, path: str | None = None) -> None:

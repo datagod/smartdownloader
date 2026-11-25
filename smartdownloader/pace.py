@@ -160,6 +160,10 @@ def _kind_label(kind: str) -> str:
         return "Speakers"
     if kind == "transcript":
         return "Transcript"
+    if kind == "extract":
+        return "Audio"
+    if kind == "convert":
+        return "Convert"
     return ""
 
 

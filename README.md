@@ -1,6 +1,6 @@
 # Smart Downloader
 
-Desktop app that saves a YouTube video and a plain-text transcript, or every video on a channel or playlist. The URL box opens with the last YouTube link you used, and the arrow beside it lists every link you have entered. While a download or transcript is running, the window shows CPU and GPU speedometers beside the processing speed and an estimate of when the work will finish.
+Desktop app that saves a YouTube video and a plain-text transcript, or every video on a channel or playlist. The Extract Audio tab copies a time range from a downloaded video into an MP3, M4A, WAV, FLAC, or Opus file. The Convert tab writes a Retro_TV MPEG-2 file from a video you choose, or from every video in a folder. The URL box opens with the last YouTube link you used, and the arrow beside it lists every link you have entered. While a download or transcript is running, the window shows CPU and GPU speedometers beside the processing speed and an estimate of when the work will finish.
 
 Videos and transcripts can go in different folders. Quality defaults to the highest resolution available. Files are named `Title - VideoId` so a later run can skip anything already downloaded. Videos are saved as MP4 and may use a modern codec such as AV1. If the Movies app cannot open one, install Microsoft's AV1 Video Extension or play it in VLC.
 

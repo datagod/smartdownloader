@@ -40,11 +40,43 @@ from smartdownloader.pace import PaceTracker, RunEstimate, status_text
 from smartdownloader.themes import THEMES, apply_library_theme, theme_for
 from smartdownloader.usage import read_usage
 from smartdownloader.speech import local_transcription_status
-from smartdownloader.downloader import download_job, reprocess_files, tools_status
+from smartdownloader.audio import (
+    AUDIO_FORMATS,
+    AudioJob,
+    audio_extension,
+    audio_output_path,
+    audio_qualities,
+    default_audio_quality,
+    format_time,
+    folder_choice_label,
+    list_video_folders,
+    videos_in_folder,
+    parse_time,
+    probe_duration,
+    run_audio_job,
+    validate_clip,
+)
+from smartdownloader.convert import (
+    MAX_RATE_CHOICES,
+    CONVERT_PRESETS,
+    KEEP_SOURCE_BITRATE,
+    RETRO_TV,
+    RETRO_TV_2,
+    VIDEO_QUALITY_CHOICES,
+    ConvertError,
+    ConvertJob,
+    convert_sources,
+    encode_from_labels,
+    qmin_choices,
+    retro_tv_output_path,
+    run_convert_jobs,
+)
+from smartdownloader.downloader import download_job, ffmpeg_path, reprocess_files, tools_status
 from smartdownloader.models import Progress, VideoResult
 from smartdownloader.naming import (
     classify_url,
     is_youtube_url,
+    safe_filename,
     shorten_path,
     split_urls,
 )
@@ -123,6 +155,13 @@ class App(ctk.CTk):
         self._pace = PaceTracker()
         self._side_pace = PaceTracker()
         self._run_pace = RunEstimate()
+        self._audio_probe_token = 0
+        self._audio_source = ""
+        self._audio_folder = ""
+        self._audio_duration: float | None = None
+        self._audio_times_touched = False
+        self._audio_folder_custom = False
+        self._convert_source = ""
         self._last_progress: Progress | None = None
         self._ffmpeg_status: tuple[str, bool] | None = None
         self._history_placeholder = True
@@ -207,8 +246,12 @@ class App(ctk.CTk):
         self.tabs.grid(row=1, column=0, sticky="ew", padx=20, pady=(8, 0))
         download_tab = self.tabs.add("Download")
         reprocess_tab = self.tabs.add("Reprocess")
+        audio_tab = self.tabs.add("Extract Audio")
+        convert_tab = self.tabs.add("Convert")
         download_tab.grid_columnconfigure(0, weight=1)
         reprocess_tab.grid_columnconfigure(0, weight=1)
+        audio_tab.grid_columnconfigure(0, weight=1)
+        convert_tab.grid_columnconfigure(0, weight=1)
 
         url_card = ctk.CTkFrame(download_tab, corner_radius=self._ui.card_radius)
         url_card.grid(row=0, column=0, sticky="ew", padx=4, pady=(0, 4))
@@ -334,6 +377,8 @@ class App(ctk.CTk):
         self.url_entry.bind("<KeyRelease>", self._on_url_changed)
         self.url_entry.bind("<<Paste>>", lambda _event: self.after(20, self._on_url_changed))
         self._build_reprocess(reprocess_tab)
+        self._build_audio(audio_tab)
+        self._build_convert(convert_tab)
         self._build_speakers()
 
         body = ctk.CTkFrame(self, corner_radius=self._ui.card_radius)
@@ -567,6 +612,942 @@ class App(ctk.CTk):
             height=18,
         )
         self.reprocess_error.grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 10))
+
+    def _build_audio(self, parent: ctk.CTkFrame) -> None:
+        self._audio_ready = False
+        self._audio_by_label: dict[str, str] = {}
+        self._audio_folders: dict[str, str] = {}
+        card = ctk.CTkFrame(parent, corner_radius=self._ui.card_radius)
+        card.grid(row=0, column=0, sticky="ew", padx=4, pady=(0, 4))
+        card.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(card, text="Downloaded video", font=self.font_body, anchor="w").grid(
+            row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(14, 2)
+        )
+        ctk.CTkLabel(
+            card,
+            text="Choose a folder, then a video in that folder. "
+            "Start and stop begin as the whole video. "
+            "Set the name, file type, and quality for the audio file.",
+            font=self.font_small,
+            text_color=self._ui.muted,
+            wraplength=740,
+            justify="left",
+            anchor="w",
+        ).grid(row=1, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 6))
+
+        ctk.CTkLabel(card, text="Folder", font=self.font_body).grid(
+            row=2, column=0, sticky="w", padx=(16, 0), pady=4
+        )
+        self.audio_source_folder = ctk.CTkComboBox(
+            card,
+            height=36,
+            font=self.font_body,
+            dropdown_font=self.font_small,
+            values=[" "],
+            command=self._on_audio_folder_picked,
+        )
+        self.audio_source_folder.set("")
+        self.audio_source_folder.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(8, 8), pady=4)
+        ctk.CTkButton(card, text="Refresh", width=90, command=self._refresh_audio_choices).grid(
+            row=2, column=3, sticky="e", padx=(0, 16), pady=4
+        )
+
+        ctk.CTkLabel(card, text="File", font=self.font_body).grid(
+            row=3, column=0, sticky="w", padx=(16, 0), pady=4
+        )
+        self.audio_file = ctk.CTkComboBox(
+            card,
+            height=36,
+            font=self.font_body,
+            dropdown_font=self.font_small,
+            values=[" "],
+            command=self._on_audio_picked,
+        )
+        self.audio_file.set("")
+        self.audio_file.grid(row=3, column=1, columnspan=3, sticky="ew", padx=(8, 16), pady=4)
+
+        ctk.CTkLabel(card, text="Start", font=self.font_body).grid(
+            row=4, column=0, sticky="w", padx=(16, 0), pady=4
+        )
+        self.audio_start_var = tk.StringVar(value="0:00")
+        start_entry = ctk.CTkEntry(
+            card, textvariable=self.audio_start_var, width=110, font=self.font_body, placeholder_text="0:00"
+        )
+        start_entry.grid(row=4, column=1, sticky="w", padx=(8, 12), pady=4)
+        start_entry.bind("<KeyRelease>", self._on_audio_time_edited)
+        ctk.CTkLabel(card, text="Stop", font=self.font_body).grid(row=4, column=2, sticky="e", padx=(0, 8))
+        stop_row = ctk.CTkFrame(card, fg_color="transparent")
+        stop_row.grid(row=4, column=3, sticky="ew", padx=(0, 16), pady=4)
+        self.audio_stop_var = tk.StringVar(value="")
+        stop_entry = ctk.CTkEntry(
+            stop_row, textvariable=self.audio_stop_var, width=110, font=self.font_body, placeholder_text="end"
+        )
+        stop_entry.pack(side="left")
+        stop_entry.bind("<KeyRelease>", self._on_audio_time_edited)
+        self.audio_length = ctk.CTkLabel(
+            stop_row, text="", font=self.font_small, text_color=self._ui.muted, anchor="w"
+        )
+        self.audio_length.pack(side="left", padx=(12, 0))
+
+        ctk.CTkLabel(card, text="Name", font=self.font_body).grid(
+            row=5, column=0, sticky="w", padx=(16, 0), pady=4
+        )
+        self.audio_name_var = tk.StringVar(value="")
+        ctk.CTkEntry(card, textvariable=self.audio_name_var, font=self.font_body).grid(
+            row=5, column=1, columnspan=3, sticky="ew", padx=(8, 16), pady=4
+        )
+
+        ctk.CTkLabel(card, text="Type", font=self.font_body).grid(
+            row=6, column=0, sticky="w", padx=(16, 0), pady=4
+        )
+        self.audio_type_var = tk.StringVar(value="MP3")
+        ctk.CTkOptionMenu(
+            card,
+            values=list(AUDIO_FORMATS),
+            variable=self.audio_type_var,
+            width=110,
+            font=self.font_body,
+            command=self._on_audio_type,
+        ).grid(row=6, column=1, sticky="w", padx=(8, 12), pady=4)
+        ctk.CTkLabel(card, text="Quality", font=self.font_body).grid(row=6, column=2, sticky="e", padx=(0, 8))
+        self.audio_quality_var = tk.StringVar(value=default_audio_quality("MP3"))
+        self.audio_quality = ctk.CTkOptionMenu(
+            card,
+            values=list(audio_qualities("MP3")),
+            variable=self.audio_quality_var,
+            width=150,
+            font=self.font_body,
+        )
+        self.audio_quality.grid(row=6, column=3, sticky="w", padx=(0, 16), pady=4)
+
+        ctk.CTkLabel(card, text="Save in", font=self.font_body).grid(
+            row=7, column=0, sticky="w", padx=(16, 0), pady=4
+        )
+        self.audio_folder_var = tk.StringVar(value="")
+        folder_entry = ctk.CTkEntry(card, textvariable=self.audio_folder_var, font=self.font_body)
+        folder_entry.grid(row=7, column=1, columnspan=2, sticky="ew", padx=(8, 8), pady=4)
+        folder_entry.bind("<KeyRelease>", self._on_audio_folder_edited)
+        folder_entry.bind("<FocusOut>", self._on_audio_folder_edited)
+        ctk.CTkButton(card, text="Browse", width=90, command=self._browse_audio_folder).grid(
+            row=7, column=3, sticky="e", padx=(0, 16), pady=4
+        )
+
+        actions = ctk.CTkFrame(card, fg_color="transparent")
+        actions.grid(row=8, column=0, columnspan=4, sticky="ew", padx=16, pady=(4, 4))
+        self.audio_extract_button = ctk.CTkButton(
+            actions,
+            text="Extract",
+            width=130,
+            font=ctk.CTkFont(family=self._ui.font, size=14, weight="bold"),
+            command=self._on_extract,
+        )
+        self.audio_extract_button.pack(side="right")
+        self.audio_error = ctk.CTkLabel(
+            card,
+            text="",
+            font=self.font_small,
+            text_color=self._ui.error,
+            anchor="w",
+            height=18,
+        )
+        self.audio_error.grid(row=9, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 10))
+        self._refresh_audio_choices()
+        self._audio_ready = True
+
+    def _refresh_audio_choices(self) -> None:
+        if not hasattr(self, "audio_source_folder"):
+            return
+        keep_file = self._audio_source
+        keep_folder = os.path.dirname(keep_file) if keep_file else self._audio_folder
+        root = self.settings.video_dir
+        labels, ordered = self._unique_choice_labels(
+            (folder_choice_label(folder, root), folder) for folder in list_video_folders(root)
+        )
+        self._audio_folders = labels
+        self._set_combo_values(self.audio_source_folder, ordered)
+        chosen = ""
+        for label, folder in labels.items():
+            if keep_folder and os.path.normcase(folder) == os.path.normcase(keep_folder):
+                chosen = label
+                break
+        if chosen:
+            self.audio_source_folder.set(chosen)
+            self._audio_folder = labels[chosen]
+            self._fill_audio_files(labels[chosen], keep_file)
+        else:
+            self._audio_folder = ""
+            if ordered:
+                self.audio_source_folder.set("")
+            self._fill_audio_files("", "")
+
+    def _fill_audio_files(self, folder: str, keep_file: str) -> None:
+        paths = videos_in_folder(folder) if folder else []
+        labels, ordered = self._unique_choice_labels(
+            (os.path.basename(path), path) for path in paths
+        )
+        self._audio_by_label = labels
+        self._set_combo_values(self.audio_file, ordered)
+        if not keep_file:
+            if ordered:
+                self.audio_file.set("")
+            return
+        self._select_audio_label(keep_file)
+        if not any(
+            os.path.normcase(candidate) == os.path.normcase(keep_file) for candidate in labels.values()
+        ):
+            self._audio_source = ""
+
+    def _on_audio_folder_picked(self, label: str) -> None:
+        folder = self._audio_folders.get(label, "")
+        if not folder:
+            return
+        if os.path.normcase(folder) == os.path.normcase(self._audio_folder) and self._audio_by_label:
+            return
+        self._audio_folder = folder
+        self._audio_source = ""
+        self._audio_duration = None
+        self._audio_times_touched = False
+        self.audio_start_var.set("0:00")
+        self.audio_stop_var.set("")
+        self.audio_name_var.set("")
+        self.audio_length.configure(text="")
+        self.audio_error.configure(text="")
+        self._fill_audio_files(folder, "")
+
+    def _unique_choice_labels(self, pairs) -> tuple[dict[str, str], list[str]]:
+        labels: dict[str, str] = {}
+        ordered: list[str] = []
+        for label, value in pairs:
+            unique = label
+            number = 2
+            while unique in labels:
+                unique = f"{label} ({number})"
+                number += 1
+            labels[unique] = value
+            ordered.append(unique)
+        return labels, ordered
+
+    def _set_combo_values(self, combo: ctk.CTkComboBox, ordered: list[str]) -> None:
+        if ordered:
+            combo.configure(values=ordered)
+            return
+        combo.configure(values=[" "])
+        combo.set("")
+        combo.configure(values=[])
+
+    def _select_audio_label(self, path: str) -> None:
+        for label, candidate in self._audio_by_label.items():
+            if os.path.normcase(candidate) == os.path.normcase(path):
+                self.audio_file.set(label)
+                return
+        self.audio_file.set("")
+
+    def _on_audio_picked(self, label: str) -> None:
+        path = self._audio_by_label.get(label, "")
+        if not path:
+            return
+        previous_folder = os.path.dirname(self._audio_source) if self._audio_source else ""
+        self._audio_source = path
+        self._audio_duration = None
+        self._audio_times_touched = False
+        self.audio_start_var.set("0:00")
+        self.audio_stop_var.set("")
+        self.audio_name_var.set(os.path.splitext(os.path.basename(path))[0])
+        if not self._audio_folder_custom or os.path.normcase(self.audio_folder_var.get()) == os.path.normcase(previous_folder):
+            self._audio_folder_custom = False
+            self.audio_folder_var.set(os.path.dirname(path))
+        self.audio_length.configure(text="Reading the length…")
+        self.audio_error.configure(text="")
+        self._audio_probe_token += 1
+        self._probe_audio_length(path, self._audio_probe_token)
+
+    def _on_audio_time_edited(self, _event: object = None) -> None:
+        self._audio_times_touched = True
+
+    def _on_audio_type(self, _value: str | None = None) -> None:
+        if not getattr(self, "_audio_ready", False) or not hasattr(self, "audio_quality"):
+            return
+        choices = list(audio_qualities(self.audio_type_var.get()))
+        self.audio_quality.configure(values=choices)
+        if self.audio_quality_var.get() not in choices:
+            self.audio_quality_var.set(default_audio_quality(self.audio_type_var.get()))
+
+    def _on_audio_folder_edited(self, _event: object = None) -> None:
+        source_dir = os.path.dirname(self._audio_source) if self._audio_source else ""
+        typed = self.audio_folder_var.get().strip()
+        self._audio_folder_custom = os.path.normcase(typed) != os.path.normcase(source_dir)
+
+    def _browse_audio_folder(self) -> None:
+        initial = self.audio_folder_var.get().strip() or self.settings.video_dir
+        if not os.path.isdir(initial):
+            initial = os.path.expanduser("~")
+        chosen = filedialog.askdirectory(parent=self, initialdir=initial, title="Audio folder")
+        if not chosen:
+            return
+        self.audio_folder_var.set(chosen)
+        self._audio_folder_custom = True
+
+    def _probe_audio_length(self, path: str, token: int) -> None:
+        ffmpeg = ffmpeg_path()
+
+        def run() -> None:
+            seconds: float | None = None
+            error = ""
+            if not ffmpeg:
+                error = "FFmpeg is required to read the length of the video."
+            else:
+                try:
+                    seconds = probe_duration(path, ffmpeg)
+                except Exception as exc:
+                    error = str(exc)
+            if not self._closing:
+                self.events.put(("audio_info", (token, path, seconds, error)))
+
+        threading.Thread(target=run, name="audio-probe", daemon=True).start()
+
+    def _apply_audio_info(self, payload: object) -> None:
+        if not isinstance(payload, tuple) or len(payload) != 4 or not hasattr(self, "audio_length"):
+            return
+        token, path, seconds, error = payload
+        if token != self._audio_probe_token or os.path.normcase(str(path)) != os.path.normcase(self._audio_source):
+            return
+        if not isinstance(seconds, (int, float)) or seconds <= 0:
+            self._audio_duration = None
+            self.audio_length.configure(text="Length unavailable")
+            if error:
+                self.audio_error.configure(text=str(error))
+            return
+        self._audio_duration = float(seconds)
+        self.audio_length.configure(text=f"Length {format_time(float(seconds))}")
+        if not self._audio_times_touched:
+            self.audio_start_var.set("0:00")
+            self.audio_stop_var.set(format_time(float(seconds)))
+
+    def _restore_audio(self, snapshot: dict[str, object]) -> None:
+        if not hasattr(self, "audio_file"):
+            return
+        self._audio_ready = False
+        file_type = str(snapshot.get("audio_type") or "MP3")
+        if file_type not in AUDIO_FORMATS:
+            file_type = "MP3"
+        self.audio_type_var.set(file_type)
+        choices = list(audio_qualities(file_type))
+        self.audio_quality.configure(values=choices)
+        quality = str(snapshot.get("audio_quality") or "")
+        self.audio_quality_var.set(quality if quality in choices else default_audio_quality(file_type))
+        self._audio_folder_custom = bool(snapshot.get("audio_folder_custom"))
+        folder = snapshot.get("audio_folder")
+        if isinstance(folder, str):
+            self.audio_folder_var.set(folder)
+        name = snapshot.get("audio_name")
+        if isinstance(name, str):
+            self.audio_name_var.set(name)
+        self._audio_times_touched = bool(snapshot.get("audio_times_touched"))
+        start = snapshot.get("audio_start")
+        stop = snapshot.get("audio_stop")
+        if isinstance(start, str):
+            self.audio_start_var.set(start)
+        if isinstance(stop, str):
+            self.audio_stop_var.set(stop)
+        duration = snapshot.get("audio_duration")
+        self._audio_duration = float(duration) if isinstance(duration, (int, float)) and duration > 0 else None
+        if self._audio_duration:
+            self.audio_length.configure(text=f"Length {format_time(self._audio_duration)}")
+        path = str(snapshot.get("audio_path") or "")
+        self._audio_source = path
+        self._refresh_audio_choices()
+        if self._audio_source and os.path.isfile(self._audio_source):
+            self._audio_probe_token += 1
+            self._probe_audio_length(self._audio_source, self._audio_probe_token)
+        self._audio_ready = True
+
+    def _build_convert(self, parent: ctk.CTkFrame) -> None:
+        card = ctk.CTkFrame(parent, corner_radius=self._ui.card_radius)
+        card.grid(row=0, column=0, sticky="ew", padx=4, pady=(0, 4))
+        card.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(card, text="Video", font=self.font_body, anchor="w").grid(
+            row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(14, 2)
+        )
+        ctk.CTkLabel(
+            card,
+            text="Choose a video, or a folder of videos, and a folder for the MPEG-2 files. "
+            "The preset writes a 720×480 program stream there, with the preset name in the file. "
+            "Videos saved directly in the source folder are converted, and converted files already "
+            "there are kept. "
+            "Retro_TV keeps a 16:9 picture in the frame. RetroTV_2 writes 720×480 "
+            "square pixels, with black bars above and below a wider picture and on the "
+            "sides of a taller picture. The image is not stretched.",
+            font=self.font_small,
+            text_color=self._ui.muted,
+            wraplength=740,
+            justify="left",
+            anchor="w",
+        ).grid(row=1, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 6))
+
+        ctk.CTkLabel(card, text="Source", font=self.font_body).grid(
+            row=2, column=0, sticky="w", padx=(16, 0), pady=4
+        )
+        self.convert_video_var = tk.StringVar(value=self._convert_source)
+        video_entry = ctk.CTkEntry(card, textvariable=self.convert_video_var, font=self.font_body)
+        video_entry.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(8, 8), pady=4)
+        video_entry.bind("<FocusOut>", self._on_convert_video_edited)
+        video_entry.bind("<Return>", self._on_convert_video_edited)
+        picks = ctk.CTkFrame(card, fg_color="transparent")
+        picks.grid(row=2, column=3, sticky="e", padx=(0, 16), pady=4)
+        ctk.CTkButton(picks, text="Video", width=80, command=self._browse_convert_video).pack(side="left")
+        ctk.CTkButton(picks, text="Folder", width=80, command=self._browse_convert_folder).pack(
+            side="left", padx=(8, 0)
+        )
+
+        ctk.CTkLabel(card, text="Preset", font=self.font_body).grid(
+            row=3, column=0, sticky="w", padx=(16, 0), pady=4
+        )
+        self.convert_preset_var = tk.StringVar(value=RETRO_TV)
+        ctk.CTkOptionMenu(
+            card,
+            values=list(CONVERT_PRESETS),
+            variable=self.convert_preset_var,
+            width=180,
+            font=self.font_body,
+            command=self._on_convert_preset,
+        ).grid(row=3, column=1, sticky="w", padx=(8, 12), pady=4)
+        self.convert_preset_hint = ctk.CTkLabel(
+            card,
+            text=self._preset_blurb(RETRO_TV),
+            font=self.font_small,
+            text_color=self._ui.muted,
+            anchor="w",
+            justify="left",
+            wraplength=460,
+        )
+        self.convert_preset_hint.grid(row=3, column=2, columnspan=2, sticky="w", padx=(0, 16), pady=4)
+
+        ctk.CTkLabel(card, text="Quality", font=self.font_body).grid(
+            row=4, column=0, sticky="w", padx=(16, 0), pady=4
+        )
+        self.convert_quality_var = tk.StringVar(value=KEEP_SOURCE_BITRATE)
+        self.convert_quality = ctk.CTkOptionMenu(
+            card,
+            values=[KEEP_SOURCE_BITRATE, *[str(value) for value in VIDEO_QUALITY_CHOICES]],
+            variable=self.convert_quality_var,
+            width=320,
+            font=self.font_body,
+            command=self._on_convert_quality,
+        )
+        self.convert_quality.grid(row=4, column=1, sticky="w", padx=(8, 12), pady=4)
+        ctk.CTkLabel(card, text="Smallest q", font=self.font_body).grid(
+            row=4, column=2, sticky="w", padx=(8, 0), pady=4
+        )
+        self.convert_qmin_var = tk.StringVar(value="2")
+        self.convert_qmin = ctk.CTkOptionMenu(
+            card,
+            values=[str(value) for value in qmin_choices(VIDEO_QUALITY_CHOICES[0])],
+            variable=self.convert_qmin_var,
+            width=120,
+            font=self.font_body,
+        )
+        self.convert_qmin.grid(row=4, column=3, sticky="w", padx=(8, 16), pady=4)
+
+        ctk.CTkLabel(card, text="Max rate", font=self.font_body).grid(
+            row=5, column=0, sticky="w", padx=(16, 0), pady=4
+        )
+        self.convert_max_rate_var = tk.StringVar(value=MAX_RATE_CHOICES[0][0])
+        self.convert_max_rate = ctk.CTkOptionMenu(
+            card,
+            values=[label for label, _value in MAX_RATE_CHOICES],
+            variable=self.convert_max_rate_var,
+            width=140,
+            font=self.font_body,
+        )
+        self.convert_max_rate.grid(row=5, column=1, sticky="w", padx=(8, 12), pady=4)
+        ctk.CTkLabel(card, text="Audio", font=self.font_body).grid(
+            row=5, column=2, sticky="w", padx=(8, 0), pady=4
+        )
+        ctk.CTkLabel(
+            card,
+            text="MP2, 48 kHz, stereo, 192 kb/s",
+            font=self.font_body,
+            anchor="w",
+        ).grid(row=5, column=3, sticky="w", padx=(8, 16), pady=4)
+        ctk.CTkLabel(
+            card,
+            text="Keep the same quality / bitrate matches the source video rate. "
+            "Audio is always MP2, 48 kHz, stereo, 192 kb/s. "
+            "A higher quality number, a higher smallest q, and a lower max rate make a smaller file.",
+            font=self.font_small,
+            text_color=self._ui.muted,
+            anchor="w",
+            justify="left",
+            wraplength=740,
+        ).grid(row=6, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 2))
+
+        ctk.CTkLabel(card, text="Output folder", font=self.font_body).grid(
+            row=7, column=0, sticky="w", padx=(16, 0), pady=4
+        )
+        self.convert_output_dir_var = tk.StringVar(value=self.settings.convert_output_dir)
+        output_entry = ctk.CTkEntry(card, textvariable=self.convert_output_dir_var, font=self.font_body)
+        output_entry.grid(row=7, column=1, columnspan=2, sticky="ew", padx=(8, 8), pady=4)
+        output_entry.bind("<FocusOut>", self._on_convert_output_dir_edited)
+        output_entry.bind("<Return>", self._on_convert_output_dir_edited)
+        ctk.CTkButton(card, text="Browse", width=90, command=self._browse_convert_output).grid(
+            row=7, column=3, sticky="w", padx=(0, 16), pady=4
+        )
+
+        ctk.CTkLabel(card, text="Output", font=self.font_body).grid(
+            row=8, column=0, sticky="nw", padx=(16, 0), pady=4
+        )
+        self.convert_output = ctk.CTkLabel(
+            card,
+            text="",
+            font=self.font_small,
+            text_color=self._ui.muted,
+            anchor="w",
+            justify="left",
+            wraplength=620,
+        )
+        self.convert_output.grid(row=8, column=1, columnspan=3, sticky="ew", padx=(8, 16), pady=4)
+
+        actions = ctk.CTkFrame(card, fg_color="transparent")
+        actions.grid(row=9, column=0, columnspan=4, sticky="ew", padx=16, pady=(4, 4))
+        self.convert_button = ctk.CTkButton(
+            actions,
+            text="Convert",
+            width=130,
+            font=ctk.CTkFont(family=self._ui.font, size=14, weight="bold"),
+            command=self._on_convert,
+        )
+        self.convert_button.pack(side="right")
+        self.convert_error = ctk.CTkLabel(
+            card,
+            text="",
+            font=self.font_small,
+            text_color=self._ui.error,
+            anchor="w",
+            height=18,
+        )
+        self.convert_error.grid(row=10, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 10))
+        self._apply_quality_mode(KEEP_SOURCE_BITRATE)
+        self._show_convert_output(self._convert_source)
+
+    def _convert_output_folder(self) -> str:
+        if not hasattr(self, "convert_output_dir_var"):
+            return ""
+        raw = self.convert_output_dir_var.get().strip()
+        if not raw:
+            return ""
+        return os.path.abspath(os.path.expanduser(raw))
+
+    def _commit_convert_output_dir(self) -> str:
+        folder = self._convert_output_folder()
+        if folder != self.settings.convert_output_dir:
+            self.settings.convert_output_dir = folder
+            try:
+                self.settings.save()
+            except OSError as exc:
+                if hasattr(self, "convert_error"):
+                    self.convert_error.configure(text=f"Could not remember that folder: {exc}")
+        return folder
+
+    def _on_convert_output_dir_edited(self, _event: object = None) -> None:
+        self._commit_convert_output_dir()
+        if hasattr(self, "convert_video_var"):
+            self._show_convert_output(self.convert_video_var.get().strip())
+
+    def _browse_convert_output(self) -> None:
+        current = self._convert_output_folder()
+        source = self.convert_video_var.get().strip() if hasattr(self, "convert_video_var") else ""
+        if current and os.path.isdir(current):
+            initial = current
+        elif os.path.isdir(source):
+            initial = source
+        elif source:
+            initial = os.path.dirname(source)
+        else:
+            initial = self.settings.video_dir
+        if not os.path.isdir(initial):
+            initial = os.path.expanduser("~")
+        chosen = filedialog.askdirectory(parent=self, initialdir=initial, title="Folder for converted videos")
+        if not chosen:
+            return
+        self.convert_output_dir_var.set(os.path.abspath(chosen))
+        self._commit_convert_output_dir()
+        if hasattr(self, "convert_video_var"):
+            self._show_convert_output(self.convert_video_var.get().strip())
+
+    def _require_convert_output_folder(self) -> str | None:
+        folder = self._convert_output_folder()
+        if not folder or os.path.isfile(folder):
+            self.convert_error.configure(text="Choose a folder for the converted videos.")
+            return None
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as exc:
+            self.convert_error.configure(text=f"Could not use that folder: {exc}")
+            return None
+        if not os.path.isdir(folder):
+            self.convert_error.configure(text="Choose a folder for the converted videos.")
+            return None
+        self._commit_convert_output_dir()
+        return folder
+
+    def _show_convert_output(self, path: str) -> None:
+        if not hasattr(self, "convert_output"):
+            return
+        folder = self._convert_output_folder()
+        if path and os.path.isdir(path):
+            sources, kept = convert_sources(path)
+            count = len(sources)
+            if count == 0 and kept:
+                text = "The videos in this folder are already converted."
+            elif count == 0:
+                text = "That folder has no videos to convert."
+            else:
+                noun = "video" if count == 1 else "videos"
+                if folder:
+                    place = (
+                        f"The MPEG-2 file is saved in {folder}."
+                        if count == 1
+                        else f"Each MPEG-2 file is saved in {folder}."
+                    )
+                else:
+                    place = "Choose a folder for the converted videos."
+                text = f"{count} {noun}. {place}"
+                if kept == 1:
+                    text += " 1 converted file is kept."
+                elif kept:
+                    text += f" {kept} converted files are kept."
+            self.convert_output.configure(text=text)
+            return
+        if path and os.path.isfile(path):
+            preset = self.convert_preset_var.get() if hasattr(self, "convert_preset_var") else RETRO_TV
+            if not folder:
+                self.convert_output.configure(text="Choose a folder for the converted video.")
+                return
+            self.convert_output.configure(text=retro_tv_output_path(path, preset, folder))
+            return
+        if folder:
+            self.convert_output.configure(text=f"Converted videos are saved in {folder}.")
+            return
+        self.convert_output.configure(text="Choose a folder for the converted videos.")
+
+    def _apply_convert_source(self, path: str) -> None:
+        self._convert_source = path
+        if hasattr(self, "convert_video_var"):
+            self.convert_video_var.set(path)
+        self._show_convert_output(path)
+        if hasattr(self, "convert_error"):
+            self.convert_error.configure(text="")
+
+    def _on_convert_video_edited(self, _event: object = None) -> None:
+        if not hasattr(self, "convert_video_var"):
+            return
+        path = self.convert_video_var.get().strip()
+        if path and (os.path.isfile(path) or os.path.isdir(path)):
+            path = os.path.abspath(path)
+        self._apply_convert_source(path)
+
+    def _browse_convert_video(self) -> None:
+        current = self.convert_video_var.get().strip() if hasattr(self, "convert_video_var") else ""
+        initial = os.path.dirname(current) if current else self.settings.video_dir
+        if not os.path.isdir(initial):
+            initial = self.settings.video_dir if os.path.isdir(self.settings.video_dir) else os.path.expanduser("~")
+        chosen = filedialog.askopenfilename(
+            parent=self,
+            title="Video to convert",
+            initialdir=initial,
+            filetypes=[
+                ("Video", "*.mp4 *.mkv *.webm *.mov *.m4v *.avi *.mpg *.mpeg *.ts *.wmv *.m2v"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not chosen:
+            return
+        self._apply_convert_source(os.path.abspath(chosen))
+
+    def _browse_convert_folder(self) -> None:
+        current = self.convert_video_var.get().strip() if hasattr(self, "convert_video_var") else ""
+        if os.path.isdir(current):
+            initial = current
+        elif current:
+            initial = os.path.dirname(current)
+        else:
+            initial = self.settings.video_dir
+        if not os.path.isdir(initial):
+            initial = os.path.expanduser("~")
+        chosen = filedialog.askdirectory(parent=self, initialdir=initial, title="Folder to convert")
+        if not chosen:
+            return
+        self._apply_convert_source(os.path.abspath(chosen))
+
+    def _preset_blurb(self, label: str) -> str:
+        if label == RETRO_TV_2:
+            return "720×480 square pixels. Bars go above and below a wider picture, and on the sides of a taller one."
+        return "MPEG-2 Main, 720×480, 29.97 fps. A 16:9 picture fills the frame."
+
+    def _on_convert_preset(self, label: str) -> None:
+        if hasattr(self, "convert_preset_hint"):
+            self.convert_preset_hint.configure(text=self._preset_blurb(label))
+        settings = CONVERT_PRESETS.get(label)
+        if settings is None:
+            return
+        self.convert_quality_var.set(settings)
+        self._apply_quality_mode(settings)
+        if hasattr(self, "convert_video_var"):
+            self._show_convert_output(self.convert_video_var.get().strip())
+
+    def _on_convert_quality(self, label: str) -> None:
+        self._apply_quality_mode(label)
+
+    def _apply_quality_mode(self, quality: str, keep_qmin: str | None = None) -> None:
+        match = quality == KEEP_SOURCE_BITRATE
+        state = "disabled" if match else "normal"
+        for name in ("convert_qmin", "convert_max_rate"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.configure(state=state)
+        if match:
+            if keep_qmin:
+                self.convert_qmin_var.set(keep_qmin)
+            return
+        self._sync_convert_qmin(quality, keep=keep_qmin)
+
+    def _sync_convert_qmin(self, quality: str, keep: str | None = None) -> None:
+        if not hasattr(self, "convert_qmin"):
+            return
+        number = int(quality) if quality.isdigit() else VIDEO_QUALITY_CHOICES[0]
+        allowed = [str(value) for value in qmin_choices(number)] or ["2"]
+        self.convert_qmin.configure(values=allowed)
+        chosen = keep if keep in allowed else self.convert_qmin_var.get()
+        if chosen not in allowed:
+            chosen = allowed[-1]
+        self.convert_qmin_var.set(chosen)
+
+    def _read_convert_encode(self) -> tuple[int, int, str, str] | None:
+        if self.convert_quality_var.get() == KEEP_SOURCE_BITRATE:
+            return (3, 2, "8000k", "192k")
+        try:
+            return encode_from_labels(
+                self.convert_quality_var.get(),
+                self.convert_qmin_var.get(),
+                self.convert_max_rate_var.get(),
+                "192 kb/s",
+            )
+        except ConvertError as exc:
+            self.convert_error.configure(text=str(exc))
+            return None
+
+    def _convert_job(self, source: str, output: str, encode: tuple[int, int, str, str]) -> ConvertJob:
+        quantizer, qmin, max_rate, audio_bitrate = encode
+        preset = self.convert_preset_var.get()
+        if preset not in CONVERT_PRESETS:
+            preset = RETRO_TV
+        return ConvertJob(
+            source,
+            output,
+            preset,
+            os.path.basename(output),
+            quantizer,
+            qmin,
+            max_rate,
+            audio_bitrate,
+            self.convert_quality_var.get() == KEEP_SOURCE_BITRATE,
+        )
+
+    def _restore_convert(self, snapshot: dict[str, object]) -> None:
+        if not hasattr(self, "convert_video_var"):
+            return
+        path = str(snapshot.get("convert_path") or "")
+        self._apply_convert_source(path)
+        preset = str(snapshot.get("convert_preset") or RETRO_TV)
+        if preset not in CONVERT_PRESETS:
+            preset = RETRO_TV
+        self.convert_preset_var.set(preset)
+        quality = str(snapshot.get("convert_quality") or KEEP_SOURCE_BITRATE)
+        allowed_quality = {str(value) for value in VIDEO_QUALITY_CHOICES}
+        allowed_quality.add(KEEP_SOURCE_BITRATE)
+        if quality not in allowed_quality:
+            quality = KEEP_SOURCE_BITRATE
+        self.convert_quality_var.set(quality)
+        self._apply_quality_mode(quality, keep_qmin=str(snapshot.get("convert_qmin") or ""))
+        max_rate = str(snapshot.get("convert_max_rate") or MAX_RATE_CHOICES[0][0])
+        if max_rate not in {label for label, _value in MAX_RATE_CHOICES}:
+            max_rate = MAX_RATE_CHOICES[0][0]
+        self.convert_max_rate_var.set(max_rate)
+        if hasattr(self, "convert_output_dir_var"):
+            saved_dir = snapshot.get("convert_output_dir")
+            if isinstance(saved_dir, str):
+                self.convert_output_dir_var.set(saved_dir)
+            else:
+                self.convert_output_dir_var.set(self.settings.convert_output_dir)
+            self._commit_convert_output_dir()
+        self._show_convert_output(self.convert_video_var.get().strip())
+
+    def _on_convert(self) -> None:
+        path = self.convert_video_var.get().strip()
+        if not path:
+            self.convert_error.configure(text="Choose a video or a folder.")
+            return
+        path = os.path.abspath(path)
+        if os.path.isdir(path):
+            self._queue_convert_folder(path)
+            return
+        if not os.path.isfile(path):
+            self.convert_error.configure(text="Choose a video or a folder.")
+            return
+        preset = self.convert_preset_var.get()
+        if preset not in CONVERT_PRESETS:
+            self.convert_error.configure(text="Choose Retro_TV, RetroTV_Small, or RetroTV_2.")
+            return
+        encode = self._read_convert_encode()
+        if encode is None:
+            return
+        if not ffmpeg_path():
+            self.convert_error.configure(text="FFmpeg is required to convert the video.")
+            return
+        folder = self._require_convert_output_folder()
+        if folder is None:
+            return
+        output = retro_tv_output_path(path, preset, folder)
+        if os.path.normcase(output) == os.path.normcase(path):
+            self.convert_error.configure(text="That name would replace the video. Choose a different video.")
+            return
+        if os.path.exists(output):
+            replace_ok = messagebox.askyesno(
+                "Replace video",
+                f"Replace this file?\n\n{output}",
+                parent=self,
+            )
+            if not replace_ok:
+                return
+        self._apply_convert_source(path)
+        self._enqueue_convert([self._convert_job(path, output, encode)])
+
+    def _queue_convert_folder(self, folder: str) -> None:
+        preset = self.convert_preset_var.get()
+        if preset not in CONVERT_PRESETS:
+            self.convert_error.configure(text="Choose Retro_TV, RetroTV_Small, or RetroTV_2.")
+            return
+        encode = self._read_convert_encode()
+        if encode is None:
+            return
+        if not ffmpeg_path():
+            self.convert_error.configure(text="FFmpeg is required to convert the video.")
+            return
+        output_folder = self._require_convert_output_folder()
+        if output_folder is None:
+            return
+        sources, kept = convert_sources(folder)
+        if not sources:
+            if kept:
+                self.convert_error.configure(text="The videos in this folder are already converted.")
+            else:
+                self.convert_error.configure(text="That folder has no videos to convert.")
+            return
+        jobs: list[ConvertJob] = []
+        existing: list[ConvertJob] = []
+        used: set[str] = set()
+        for source in sources:
+            output = retro_tv_output_path(source, preset, output_folder)
+            number = 2
+            while os.path.normcase(output) in used or os.path.normcase(output) == os.path.normcase(source):
+                stem = os.path.splitext(os.path.basename(retro_tv_output_path(source, preset, output_folder)))[0]
+                output = os.path.join(output_folder, f"{stem} {number}.mpg")
+                number += 1
+            used.add(os.path.normcase(output))
+            job = self._convert_job(source, output, encode)
+            jobs.append(job)
+            if os.path.exists(output):
+                existing.append(job)
+        if existing:
+            shown = "\n".join(job.title for job in existing[:8])
+            extra = len(existing) - 8
+            if extra > 0:
+                shown += f"\n… and {extra} more."
+            replace_ok = messagebox.askyesno(
+                "Replace videos",
+                f"{len(existing)} {preset} files are already in the output folder. Replace them?\n\n{shown}",
+                parent=self,
+            )
+            if not replace_ok:
+                jobs = [job for job in jobs if job not in existing]
+                if jobs:
+                    self._log(f"Keeping {len(existing)} existing {preset} files.")
+        if not jobs:
+            self.convert_error.configure(text=f"Those videos already have {preset} files.")
+            return
+        self._apply_convert_source(folder)
+        self._enqueue_convert(jobs)
+
+    def _enqueue_convert(self, jobs: list[ConvertJob]) -> None:
+        if not jobs:
+            return
+        self.convert_error.configure(text="")
+        generation = self._generation_now()
+        self.work_queue.put((generation, "convert", tuple(jobs), ""))
+        self.pending += 1
+        job = jobs[0]
+        if job.match_source_bitrate:
+            detail = KEEP_SOURCE_BITRATE
+        else:
+            detail = f"q {job.quantizer}, smallest q {job.qmin}, max {job.max_rate}, audio {job.audio_bitrate}"
+        if len(jobs) == 1:
+            self._log(f"Queued convert: {job.title} ({detail})")
+        else:
+            self._log(f"Queued convert: {len(jobs)} videos to {job.preset} ({detail}).")
+        self._refresh_queue_label()
+        self.cancel_button.configure(state="normal")
+
+    def _on_extract(self) -> None:
+        path = self._audio_source
+        if not path or not os.path.isfile(path):
+            self.audio_error.configure(text="Choose a downloaded video.")
+            return
+        start = parse_time(self.audio_start_var.get())
+        stop = parse_time(self.audio_stop_var.get())
+        message = validate_clip(start, stop, self._audio_duration)
+        if message or start is None or stop is None:
+            self.audio_error.configure(text=message or "Start and stop need a time.")
+            return
+        if self._audio_duration is not None and stop > self._audio_duration:
+            stop = self._audio_duration
+        folder = self.audio_folder_var.get().strip()
+        if not folder:
+            self.audio_error.configure(text="Choose a folder for the audio file.")
+            return
+        raw_name = self.audio_name_var.get().strip()
+        if not raw_name:
+            self.audio_error.configure(text="Type a name for the audio file.")
+            return
+        file_type = self.audio_type_var.get()
+        quality = self.audio_quality_var.get()
+        if quality not in audio_qualities(file_type):
+            self.audio_error.configure(text="Choose a quality for that file type.")
+            return
+        if not ffmpeg_path():
+            self.audio_error.configure(text="FFmpeg is required to extract audio.")
+            return
+        extension = audio_extension(file_type)
+        output = audio_output_path(folder, raw_name, extension)
+        if os.path.normcase(os.path.abspath(output)) == os.path.normcase(os.path.abspath(path)):
+            self.audio_error.configure(text="That name would replace the video. Choose a different name.")
+            return
+        if os.path.exists(output):
+            replace_ok = messagebox.askyesno(
+                "Replace audio",
+                f"Replace this file?\n\n{output}",
+                parent=self,
+            )
+            if not replace_ok:
+                return
+        title = safe_filename(os.path.splitext(os.path.basename(output))[0]) or "audio"
+        self.audio_error.configure(text="")
+        job = AudioJob(path, start, stop, output, file_type, quality, title)
+        generation = self._generation_now()
+        self.work_queue.put((generation, "extract", job, ""))
+        self.pending += 1
+        self._log(f"Queued audio: {os.path.basename(output)} from {format_time(start)} to {format_time(stop)}.")
+        self._refresh_queue_label()
+        self.cancel_button.configure(state="normal")
 
     def _refresh_reprocess_list(self) -> None:
         inner = getattr(self.reprocess_list, "_textbox", self.reprocess_list)
@@ -978,7 +1959,29 @@ class App(ctk.CTk):
                     return self._ask_confirm(name, count, total, snapshot or active, expected, note)
 
                 try:
-                    if kind == "reprocess":
+                    if kind == "convert":
+                        if isinstance(payload, ConvertJob):
+                            convert_jobs = [payload]
+                        elif isinstance(payload, tuple):
+                            convert_jobs = [job for job in payload if isinstance(job, ConvertJob)]
+                        else:
+                            convert_jobs = []
+                        run_convert_jobs(
+                            convert_jobs,
+                            cancelled=cancelled,
+                            on_progress=lambda progress: self.events.put(("progress", progress)),
+                            on_result=lambda result: self.events.put(("result", result)),
+                            on_log=lambda message: self.events.put(("log", message)),
+                        )
+                    elif kind == "extract":
+                        run_audio_job(
+                            payload,  # type: ignore[arg-type]
+                            cancelled=cancelled,
+                            on_progress=lambda progress: self.events.put(("progress", progress)),
+                            on_result=lambda result: self.events.put(("result", result)),
+                            on_log=lambda message: self.events.put(("log", message)),
+                        )
+                    elif kind == "reprocess":
                         paths, speaker_count, speaker_names, detect = payload  # type: ignore[misc]
                         job_settings = replace(
                             settings,
@@ -1084,6 +2087,8 @@ class App(ctk.CTk):
             self._sync_meters()
         elif kind == "confirm":
             self._show_confirm(payload)
+        elif kind == "audio_info":
+            self._apply_audio_info(payload)
         elif kind == "ffmpeg":
             text, ok = payload  # type: ignore[misc]
             self._ffmpeg_status = (str(text), bool(ok))
@@ -1399,6 +2404,27 @@ class App(ctk.CTk):
             "history_placeholder": self._history_placeholder,
             "channel_sort": self.channel_sort_button.get() if hasattr(self, "channel_sort_button") else "",
             "channel_batch": self.channel_batch_var.get() if hasattr(self, "channel_batch_var") else "",
+            "audio_path": self._audio_source,
+            "audio_start": self.audio_start_var.get() if hasattr(self, "audio_start_var") else "",
+            "audio_stop": self.audio_stop_var.get() if hasattr(self, "audio_stop_var") else "",
+            "audio_name": self.audio_name_var.get() if hasattr(self, "audio_name_var") else "",
+            "audio_type": self.audio_type_var.get() if hasattr(self, "audio_type_var") else "MP3",
+            "audio_quality": self.audio_quality_var.get() if hasattr(self, "audio_quality_var") else "",
+            "audio_folder": self.audio_folder_var.get() if hasattr(self, "audio_folder_var") else "",
+            "audio_times_touched": self._audio_times_touched,
+            "audio_folder_custom": self._audio_folder_custom,
+            "audio_duration": self._audio_duration,
+            "convert_path": self.convert_video_var.get() if hasattr(self, "convert_video_var") else self._convert_source,
+            "convert_preset": self.convert_preset_var.get() if hasattr(self, "convert_preset_var") else RETRO_TV,
+            "convert_quality": self.convert_quality_var.get() if hasattr(self, "convert_quality_var") else KEEP_SOURCE_BITRATE,
+            "convert_qmin": self.convert_qmin_var.get() if hasattr(self, "convert_qmin_var") else "2",
+            "convert_max_rate": self.convert_max_rate_var.get() if hasattr(self, "convert_max_rate_var") else "8000 kb/s",
+            "convert_audio_rate": "192 kb/s",
+            "convert_output_dir": (
+                self.convert_output_dir_var.get()
+                if hasattr(self, "convert_output_dir_var")
+                else self.settings.convert_output_dir
+            ),
         }
 
     def _restore_view(self, snapshot: dict[str, object]) -> None:
@@ -1418,8 +2444,10 @@ class App(ctk.CTk):
         self._sync_channel_options()
         self._on_url_changed()
         tab = str(snapshot.get("tab") or "Download")
-        if tab in {"Download", "Reprocess"}:
+        if tab in {"Download", "Reprocess", "Extract Audio", "Convert"}:
             self.tabs.set(tab)
+        self._restore_audio(snapshot)
+        self._restore_convert(snapshot)
         self._replace_textbox(self.log, str(snapshot.get("log") or ""), _log_tag)
         if snapshot.get("history_placeholder"):
             self._history_placeholder = True
@@ -1937,6 +2965,11 @@ class SettingsDialog(ctk.CTkToplevel):
             cookies_file=cookies,
             last_url=master.settings.last_url if isinstance(master, App) else "",
             url_history=list(master.settings.url_history) if isinstance(master, App) else [],
+            convert_output_dir=(
+                master.convert_output_dir_var.get()
+                if isinstance(master, App) and hasattr(master, "convert_output_dir_var")
+                else master.settings.convert_output_dir if isinstance(master, App) else ""
+            ),
         )
         self._on_save(settings)
         self.destroy()

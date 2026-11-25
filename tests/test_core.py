@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -297,10 +298,12 @@ class SettingsTests(unittest.TestCase):
                 language="es",
                 channel_limit=5,
                 appearance="light",
+                convert_output_dir=os.path.join(root, "converted"),
             )
             settings.save(path)
             loaded = Settings.load(path)
             self.assertEqual(loaded.quality, "1080")
+            self.assertEqual(loaded.convert_output_dir, os.path.join(root, "converted"))
             self.assertEqual(loaded.language, "es")
             self.assertEqual(loaded.channel_limit, 5)
             self.assertEqual(loaded.appearance, "light")
@@ -1523,6 +1526,579 @@ class DownloadPerformanceTests(unittest.TestCase):
             resumed.line("Clip"),
             "Clip: Downloaded 10.0 MB at 2.0 MB/s.",
         )
+
+
+class AudioExtractTests(unittest.TestCase):
+    def test_times_and_output_choices(self) -> None:
+        from smartdownloader.audio import (
+            audio_output_path,
+            duration_from_ffmpeg_text,
+            encode_args,
+            folder_choice_label,
+            format_time,
+            list_downloaded_videos,
+            list_video_folders,
+            parse_time,
+            progress_seconds,
+            validate_clip,
+            videos_in_folder,
+        )
+
+        self.assertEqual(parse_time("90"), 90)
+        self.assertEqual(parse_time("1:30"), 90)
+        self.assertEqual(parse_time("1:02:03"), 3723)
+        self.assertEqual(parse_time("1:02:03.5"), 3723.5)
+        self.assertIsNone(parse_time(""))
+        self.assertIsNone(parse_time("1:60"))
+        self.assertEqual(format_time(0), "0:00")
+        self.assertEqual(format_time(90), "1:30")
+        self.assertEqual(format_time(3723), "1:02:03")
+        self.assertIsNone(validate_clip(0, 90, 120))
+        self.assertIn("after the start", validate_clip(10, 10, 120) or "")
+        self.assertIn("past the end", validate_clip(0, 130, 120) or "")
+        self.assertEqual(
+            duration_from_ffmpeg_text("Duration: 00:12:04.32, start: 0.000000"),
+            724.32,
+        )
+        self.assertEqual(progress_seconds("out_time=00:00:01.50"), 1.5)
+        self.assertEqual(encode_args("MP3", "192 kbps"), ["-c:a", "libmp3lame", "-b:a", "192k"])
+        self.assertEqual(encode_args("WAV", "16-bit 48 kHz"), ["-c:a", "pcm_s16le", "-ar", "48000"])
+
+        with tempfile.TemporaryDirectory() as root:
+            channel = os.path.join(root, "Channel")
+            os.makedirs(channel)
+            kept = os.path.join(channel, "Talk - abcdefghijk.mp4")
+            partial = os.path.join(root, "Talk - abcdefghijk.mp4.part")
+            loose = os.path.join(root, "notes.mp3")
+            with open(kept, "wb") as handle:
+                handle.write(b"video")
+            with open(partial, "wb") as handle:
+                handle.write(b"part")
+            with open(loose, "wb") as handle:
+                handle.write(b"song")
+            found = list_downloaded_videos(root)
+            self.assertEqual(found, [os.path.abspath(kept)])
+            self.assertEqual(list_video_folders(root), [os.path.abspath(channel)])
+            self.assertEqual(folder_choice_label(channel, root), "Channel")
+            self.assertEqual(videos_in_folder(channel), [os.path.abspath(kept)])
+
+            root_video = os.path.join(root, "Intro - zzzzzzzzzzz.mp4")
+            with open(root_video, "wb") as handle:
+                handle.write(b"root")
+            os.makedirs(os.path.join(root, "Empty"))
+            partial_dir = os.path.join(root, "Partial")
+            os.makedirs(partial_dir)
+            with open(os.path.join(partial_dir, "clip.mp4.part"), "wb") as handle:
+                handle.write(b"part")
+            self.assertEqual(
+                list_video_folders(root),
+                [os.path.abspath(root), os.path.abspath(channel)],
+            )
+            self.assertEqual(folder_choice_label(root, root), "Video folder")
+            self.assertEqual(videos_in_folder(root), [os.path.abspath(root_video)])
+            self.assertEqual(videos_in_folder(os.path.join(root, "Empty")), [])
+            self.assertTrue(
+                audio_output_path(root, "Talk - abcdefghijk.mp3", ".mp3").endswith("Talk - abcdefghijk.mp3")
+            )
+
+    def test_extract_writes_a_wav_clip(self) -> None:
+        import wave
+
+        from smartdownloader.audio import AudioJob, extract_audio
+        from smartdownloader.downloader import ffmpeg_path
+
+        ffmpeg = ffmpeg_path()
+        if not ffmpeg:
+            self.skipTest("ffmpeg is not installed")
+        with tempfile.TemporaryDirectory() as root:
+            source = os.path.join(root, "tone.wav")
+            with wave.open(source, "w") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(16000)
+                handle.writeframes(b"\x00\x10" * 16000)
+            output = os.path.join(root, "clip.wav")
+            job = AudioJob(source, 0.25, 0.75, output, "WAV", "16-bit 48 kHz", "clip")
+            extract_audio(job, ffmpeg, cancelled=lambda: False, on_progress=lambda _progress: None)
+            with wave.open(output, "r") as handle:
+                self.assertEqual(handle.getframerate(), 48000)
+                self.assertGreater(handle.getnframes(), 20000)
+                self.assertLess(handle.getnframes(), 28000)
+
+
+class ConvertRetroTvTests(unittest.TestCase):
+    def test_command_and_output_name(self) -> None:
+        from smartdownloader.convert import (
+            RETRO_TV_FILTER,
+            RETRO_TV_PAD_FILTER,
+            is_four_by_three,
+            retro_tv_command,
+            retro_tv_output_path,
+            source_info_from_ffmpeg_text,
+        )
+
+        report = """
+Input #0, mov, from 'clip.mp4':
+  Duration: 00:00:12.00, start: 0.000000, bitrate: 100 kb/s
+  Stream #0:0[0x1](und): Video: h264, yuv420p, 640x480 [SAR 1:1 DAR 4:3], 30 fps
+  Stream #0:1[0x2](und): Video: mjpeg, yuvj420p, 100x100 (attached pic)
+  Stream #0:2[0x3](und): Audio: aac, 48000 Hz, stereo, fltp, 128 kb/s
+"""
+        info = source_info_from_ffmpeg_text(report)
+        self.assertTrue(info.has_video)
+        self.assertTrue(info.has_audio)
+        self.assertEqual(info.duration, 12.0)
+        self.assertAlmostEqual(info.aspect or 0, 4 / 3)
+        self.assertTrue(is_four_by_three(info.aspect))
+        self.assertIsNone(info.video_kbps)
+        self.assertEqual(info.audio_kbps, 128)
+        self.assertEqual(info.format_kbps, 100)
+        rated = source_info_from_ffmpeg_text(
+            "Duration: 00:01:00.20, start: 0.000000, bitrate: 310 kb/s\n"
+            "Stream #0:0(eng): Video: vp9, yuv420p, 480x360, 143 kb/s, SAR 1:1 DAR 4:3, 29.94 fps\n"
+            "Stream #0:1(eng): Audio: opus, 48000 Hz, stereo, fltp, 159 kb/s\n"
+        )
+        self.assertEqual(rated.video_kbps, 143)
+        self.assertEqual(rated.audio_kbps, 159)
+        from smartdownloader.convert import matched_video_kbps
+
+        self.assertEqual(matched_video_kbps(rated), 143)
+        missing_video = source_info_from_ffmpeg_text(
+            "Duration: 00:01:00.00, bitrate: 310 kb/s\n"
+            "Stream #0:0: Video: h264, yuv420p, 480x360, 29.97 fps\n"
+            "Stream #0:1: Audio: opus, 48000 Hz, stereo, 159 kb/s\n"
+        )
+        self.assertEqual(matched_video_kbps(missing_video), 151)
+        silent = source_info_from_ffmpeg_text(
+            "Duration: 00:00:01.00, start: 0.000000\n"
+            "Stream #0:0: Video: mpeg2video, yuv420p, 720x480, 29.97 fps\n"
+        )
+        self.assertTrue(silent.has_video)
+        self.assertFalse(silent.has_audio)
+        self.assertAlmostEqual(silent.aspect or 0, 720 / 480)
+        self.assertFalse(is_four_by_three(silent.aspect))
+        wide = source_info_from_ffmpeg_text(
+            "Stream #0:0: Video: h264, yuv420p, 1920x1080 [SAR 1:1 DAR 16:9], 30 fps\n"
+        )
+        self.assertAlmostEqual(wide.aspect or 0, 16 / 9)
+        self.assertFalse(is_four_by_three(wide.aspect))
+        portrait = source_info_from_ffmpeg_text(
+            "Stream #0:0: Video: h264, yuv420p, 1080x1440, 30 fps\n"
+        )
+        self.assertAlmostEqual(portrait.aspect or 0, 3 / 4)
+        anamorphic = source_info_from_ffmpeg_text(
+            "Stream #0:0: Video: mpeg2video, yuv420p, 720x480 [SAR 8:9 DAR 4:3], 29.97 fps\n"
+        )
+        self.assertTrue(is_four_by_three(anamorphic.aspect))
+
+        with_audio = retro_tv_command("ffmpeg", "in.mp4", "out.mpg", has_audio=True)
+        self.assertEqual(
+            with_audio[with_audio.index("-filter_complex") :],
+            [
+                "-filter_complex",
+                RETRO_TV_FILTER,
+                "-map",
+                "[v]",
+                "-map",
+                "0:a:0",
+                "-sn",
+                "-dn",
+                "-shortest",
+                "-r:v",
+                "30000/1001",
+                "-fps_mode:v",
+                "cfr",
+                "-c:v",
+                "mpeg2video",
+                "-profile:v",
+                "main",
+                "-level:v",
+                "main",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "30",
+                "-bf",
+                "2",
+                "-b_strategy",
+                "0",
+                "-q:v",
+                "3",
+                "-qmin",
+                "2",
+                "-qmax",
+                "12",
+                "-maxrate:v",
+                "8000k",
+                "-bufsize:v",
+                "1835008",
+                "-sc_threshold",
+                "1000000000",
+                "-mpv_flags",
+                "+strict_gop",
+                "-aspect",
+                "16:9",
+                "-colorspace",
+                "smpte170m",
+                "-color_range",
+                "tv",
+                "-c:a",
+                "mp2",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-muxrate",
+                "10000k",
+                "-f",
+                "vob",
+                "out.mpg",
+            ],
+        )
+        self.assertNotIn("anullsrc=channel_layout=stereo:sample_rate=48000", with_audio)
+        padded = retro_tv_command("ffmpeg", "in.mp4", "out.mpg", has_audio=True, four_by_three=False)
+        pad_filter = padded[padded.index("-filter_complex") + 1]
+        self.assertEqual(pad_filter, RETRO_TV_FILTER)
+        self.assertEqual(pad_filter, RETRO_TV_PAD_FILTER)
+        self.assertIn("scale=1920:1080:force_original_aspect_ratio=decrease", pad_filter)
+        self.assertIn("pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black", pad_filter)
+        self.assertIn("scale=720:480", pad_filter)
+        from smartdownloader.convert import ConvertError, encode_from_labels
+
+        smaller = retro_tv_command(
+            "ffmpeg",
+            "in.mp4",
+            "out.mpg",
+            has_audio=True,
+            quantizer=8,
+            qmin=6,
+            max_rate="5000k",
+            audio_bitrate="128k",
+        )
+        self.assertEqual(smaller[smaller.index("-q:v") + 1], "8")
+        self.assertEqual(smaller[smaller.index("-qmin") + 1], "6")
+        self.assertEqual(smaller[smaller.index("-qmax") + 1], "12")
+        self.assertEqual(smaller[smaller.index("-maxrate:v") + 1], "5000k")
+        self.assertEqual(smaller[smaller.index("-b:a") + 1], "192k")
+        self.assertEqual(smaller[smaller.index("-muxrate") + 1], "7000k")
+        self.assertEqual(smaller[smaller.index("-f") + 1], "vob")
+        self.assertEqual(smaller[smaller.index("-ar") + 1], "48000")
+        self.assertEqual(smaller[smaller.index("-ac") + 1], "2")
+        self.assertEqual(encode_from_labels("8", "6", "5000 kb/s", "128 kb/s"), (8, 6, "5000k", "128k"))
+        from smartdownloader.convert import CONVERT_PRESETS
+
+        self.assertEqual(CONVERT_PRESETS["Retro_TV"], "3")
+        self.assertEqual(CONVERT_PRESETS["RetroTV_Small"], "5")
+        self.assertEqual(CONVERT_PRESETS["RetroTV_2"], "3")
+        square = retro_tv_command(
+            "ffmpeg",
+            "in.mp4",
+            "out.mpg",
+            has_audio=True,
+            preset="RetroTV_2",
+        )
+        from smartdownloader.convert import RETRO_TV_2_FILTER
+
+        self.assertEqual(square[square.index("-filter_complex") + 1], RETRO_TV_2_FILTER)
+        self.assertEqual(square[square.index("-aspect") + 1], "3:2")
+        self.assertIn("setsar=1", RETRO_TV_2_FILTER)
+        self.assertNotIn("setsar=32/27", RETRO_TV_2_FILTER)
+        self.assertIn("scale=720:480:force_original_aspect_ratio=decrease", RETRO_TV_2_FILTER)
+        self.assertEqual(encode_from_labels("5", "2", "8000 kb/s", "160 kb/s"), (5, 2, "8000k", "160k"))
+        kept = retro_tv_command(
+            "ffmpeg",
+            "in.mp4",
+            "out.mpg",
+            has_audio=True,
+            video_bitrate="143k",
+            audio_bitrate="160k",
+        )
+        self.assertEqual(kept[kept.index("-b:v") + 1], "143k")
+        self.assertEqual(kept[kept.index("-minrate:v") + 1], "143k")
+        self.assertEqual(kept[kept.index("-maxrate:v") + 1], "143k")
+        self.assertEqual(kept[kept.index("-b:a") + 1], "192k")
+        self.assertEqual(kept[kept.index("-muxrate") + 1], "2143k")
+        self.assertEqual(kept[kept.index("-f") + 1], "vob")
+        self.assertNotIn("-q:v", kept)
+        with self.assertRaises(ConvertError):
+            encode_from_labels("3", "8", "8000 kb/s", "192 kb/s")
+        silent_command = retro_tv_command("ffmpeg", "in.mp4", "out.mpg", has_audio=False)
+        self.assertEqual(
+            silent_command[silent_command.index("-i") + 1 : silent_command.index("-filter_complex")],
+            ["in.mp4", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"],
+        )
+        self.assertEqual(
+            [silent_command[index + 1] for index, item in enumerate(silent_command) if item == "-map"],
+            ["[v]", "1:a:0"],
+        )
+
+        with tempfile.TemporaryDirectory() as root:
+            source = os.path.join(root, "NES-Super_Mario_Bros._3.mp4")
+            self.assertEqual(
+                retro_tv_output_path(source),
+                os.path.join(root, "NES-Super_Mario_Bros._3 - Retro_TV.mpg"),
+            )
+            self.assertEqual(
+                retro_tv_output_path(source, "RetroTV_Small"),
+                os.path.join(root, "NES-Super_Mario_Bros._3 - RetroTV_Small.mpg"),
+            )
+            already = os.path.join(root, "Clip - Retro_TV.mpg")
+            self.assertNotEqual(os.path.normcase(retro_tv_output_path(already)), os.path.normcase(already))
+            output_dir = os.path.join(root, "converted")
+            self.assertEqual(
+                retro_tv_output_path(source, "Retro_TV", output_dir),
+                os.path.join(output_dir, "NES-Super_Mario_Bros._3 - Retro_TV.mpg"),
+            )
+
+    def test_folder_lists_videos_and_keeps_retro_tv_files(self) -> None:
+        from smartdownloader.convert import convert_sources, is_retro_tv_output
+
+        self.assertTrue(is_retro_tv_output(r"C:\Shows\Done - Retro_TV.mpg"))
+        self.assertTrue(is_retro_tv_output(r"C:\Shows\Done - Retro_TV copy.mpg"))
+        self.assertTrue(is_retro_tv_output(r"C:\Shows\Done - RetroTV_Small.mpg"))
+        self.assertTrue(is_retro_tv_output(r"C:\Shows\Done - RetroTV_Small copy.mpg"))
+        self.assertFalse(is_retro_tv_output(r"C:\Shows\Done - Retro_TV.mp4"))
+        self.assertFalse(is_retro_tv_output(r"C:\Shows\Source.mpg"))
+
+        with tempfile.TemporaryDirectory() as root:
+            nested = os.path.join(root, "Nested")
+            os.makedirs(nested)
+            names = [
+                "Talk.mp4",
+                "Other.MKV",
+                "notes.txt",
+                "Talk.mp4.part",
+                "Clip.f248.mp4",
+                "Done - Retro_TV.mpg",
+                "Clip - RetroTV_Small.mpg",
+                "Source.mpg",
+            ]
+            for name in names:
+                with open(os.path.join(root, name), "wb") as handle:
+                    handle.write(b"v")
+            with open(os.path.join(nested, "Deep.mp4"), "wb") as handle:
+                handle.write(b"v")
+            found, kept = convert_sources(root)
+            self.assertEqual(kept, 2)
+            self.assertEqual(
+                [os.path.basename(path) for path in found],
+                ["Other.MKV", "Source.mpg", "Talk.mp4"],
+            )
+            self.assertEqual(convert_sources(os.path.join(root, "missing")), ([], 0))
+
+        from smartdownloader.convert import ConvertJob, run_convert_jobs
+
+        logs: list[str] = []
+        run_convert_jobs(
+            [ConvertJob("in.mp4", "out.mpg", "Retro_TV", "out.mpg")],
+            cancelled=lambda: True,
+            on_progress=lambda _progress: None,
+            on_result=lambda _result: None,
+            on_log=logs.append,
+        )
+        self.assertEqual(logs, ["Stopped the remaining videos."])
+
+    def test_retro_tv_writes_the_television_window(self) -> None:
+        from smartdownloader.convert import ConvertJob, RETRO_TV, convert_video
+        from smartdownloader.downloader import ffmpeg_path
+        from smartdownloader.windows import console_popen_kwargs
+
+        ffmpeg = ffmpeg_path()
+        if not ffmpeg:
+            self.skipTest("ffmpeg is not installed")
+        with tempfile.TemporaryDirectory() as root:
+            source = os.path.join(root, "white.mpg")
+            made = subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=white:s=640x480:r=30:d=0.4",
+                    "-t",
+                    "0.4",
+                    "-c:v",
+                    "mpeg2video",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "mpeg",
+                    source,
+                ],
+                capture_output=True,
+                check=False,
+                **console_popen_kwargs(),
+            )
+            if made.returncode != 0 or not os.path.isfile(source):
+                self.skipTest("ffmpeg could not make a sample video")
+            output = os.path.join(root, "white - Retro_TV.mpg")
+            convert_video(
+                ConvertJob(source, output, RETRO_TV, "white - Retro_TV.mpg"),
+                ffmpeg,
+                cancelled=lambda: False,
+                on_progress=lambda _progress: None,
+            )
+            described = subprocess.run(
+                [ffmpeg, "-hide_banner", "-i", output],
+                capture_output=True,
+                check=False,
+                **console_popen_kwargs(),
+            )
+            text = described.stderr.decode("utf-8", "replace")
+            self.assertIn("mpeg2video (Main)", text)
+            self.assertIn("yuv420p(tv, smpte170m", text)
+            self.assertIn("720x480", text)
+            self.assertIn("SAR 32:27", text)
+            self.assertIn("DAR 16:9", text)
+            self.assertIn("29.97 fps", text)
+            self.assertIn("mp2", text)
+            self.assertIn("48000 Hz", text)
+            self.assertIn("stereo", text)
+            self.assertIn("192 kb/s", text)
+            center = _luma_average(ffmpeg, output, "80:80:320:200")
+            top = _luma_average(ffmpeg, output, "40:8:320:16")
+            side = _luma_average(ffmpeg, output, "8:8:16:200")
+            self.assertGreater(center, 180, f"center YAVG {center}")
+            self.assertGreater(top, 180, f"top YAVG {top}")
+            self.assertLess(side, 30, f"side bar YAVG {side}")
+
+    def test_wide_picture_fills_the_frame(self) -> None:
+        from smartdownloader.convert import RETRO_TV, ConvertJob, convert_video
+        from smartdownloader.downloader import ffmpeg_path
+        from smartdownloader.windows import console_popen_kwargs
+
+        ffmpeg = ffmpeg_path()
+        if not ffmpeg:
+            self.skipTest("ffmpeg is not installed")
+        with tempfile.TemporaryDirectory() as root:
+            source = os.path.join(root, "wide.mpg")
+            made = subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=white:s=640x360:r=30:d=0.4",
+                    "-t",
+                    "0.4",
+                    "-c:v",
+                    "mpeg2video",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "mpeg",
+                    source,
+                ],
+                capture_output=True,
+                check=False,
+                **console_popen_kwargs(),
+            )
+            if made.returncode != 0 or not os.path.isfile(source):
+                self.skipTest("ffmpeg could not make a sample video")
+            output = os.path.join(root, "wide - Retro_TV.mpg")
+            convert_video(
+                ConvertJob(source, output, RETRO_TV, "wide - Retro_TV.mpg"),
+                ffmpeg,
+                cancelled=lambda: False,
+                on_progress=lambda _progress: None,
+            )
+            center = _luma_average(ffmpeg, output, "80:80:320:200")
+            top = _luma_average(ffmpeg, output, "8:8:40:16")
+            corner = _luma_average(ffmpeg, output, "8:8:700:16")
+            self.assertGreater(center, 180, f"center YAVG {center}")
+            self.assertGreater(top, 180, f"top YAVG {top}")
+            self.assertGreater(corner, 180, f"corner YAVG {corner}")
+
+    def test_retrotv2_uses_square_pixels_and_bars(self) -> None:
+        from smartdownloader.convert import RETRO_TV_2, ConvertJob, convert_video
+        from smartdownloader.downloader import ffmpeg_path
+        from smartdownloader.windows import console_popen_kwargs
+
+        ffmpeg = ffmpeg_path()
+        if not ffmpeg:
+            self.skipTest("ffmpeg is not installed")
+        with tempfile.TemporaryDirectory() as root:
+            wide = os.path.join(root, "wide.mpg")
+            tall = os.path.join(root, "tall.mpg")
+            for path, size in ((wide, "640x360"), (tall, "640x480")):
+                made = subprocess.run(
+                    [
+                        ffmpeg, "-hide_banner", "-nostdin", "-y",
+                        "-f", "lavfi", "-i", f"color=c=white:s={size}:r=30:d=0.4",
+                        "-t", "0.4", "-c:v", "mpeg2video", "-pix_fmt", "yuv420p",
+                        "-f", "mpeg", path,
+                    ],
+                    capture_output=True,
+                    check=False,
+                    **console_popen_kwargs(),
+                )
+                if made.returncode != 0 or not os.path.isfile(path):
+                    self.skipTest("ffmpeg could not make a sample video")
+            wide_out = os.path.join(root, "wide - RetroTV_2.mpg")
+            convert_video(
+                ConvertJob(wide, wide_out, RETRO_TV_2, "wide - RetroTV_2.mpg"),
+                ffmpeg,
+                cancelled=lambda: False,
+                on_progress=lambda _progress: None,
+            )
+            described = subprocess.run(
+                [ffmpeg, "-hide_banner", "-i", wide_out],
+                capture_output=True,
+                check=False,
+                **console_popen_kwargs(),
+            )
+            text = described.stderr.decode("utf-8", "replace")
+            self.assertIn("720x480", text)
+            self.assertIn("SAR 1:1", text)
+            self.assertIn("DAR 3:2", text)
+            self.assertGreater(_luma_average(ffmpeg, wide_out, "80:80:320:200"), 180)
+            self.assertLess(_luma_average(ffmpeg, wide_out, "40:8:320:12"), 40)
+            self.assertGreater(_luma_average(ffmpeg, wide_out, "16:40:200:80"), 180)
+            tall_out = os.path.join(root, "tall - RetroTV_2.mpg")
+            convert_video(
+                ConvertJob(tall, tall_out, RETRO_TV_2, "tall - RetroTV_2.mpg"),
+                ffmpeg,
+                cancelled=lambda: False,
+                on_progress=lambda _progress: None,
+            )
+            self.assertGreater(_luma_average(ffmpeg, tall_out, "40:8:320:16"), 180)
+            self.assertLess(_luma_average(ffmpeg, tall_out, "8:8:16:200"), 40)
+
+
+def _luma_average(ffmpeg: str, path: str, crop: str) -> float:
+    from smartdownloader.windows import console_popen_kwargs
+
+    completed = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-i",
+            path,
+            "-vf",
+            f"crop={crop}:exact=1,format=yuv444p,signalstats,metadata=print:file=-",
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+        **console_popen_kwargs(),
+    )
+    text = completed.stdout.decode("utf-8", "replace") + completed.stderr.decode("utf-8", "replace")
+    match = re.search(r"lavfi\.signalstats\.YAVG=([0-9.]+)", text)
+    if match is None:
+        raise AssertionError(f"no YAVG for crop {crop}\n{text[-500:]}")
+    return float(match.group(1))
 
 
 class ConsoleWindowTests(unittest.TestCase):
