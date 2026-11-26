@@ -65,6 +65,7 @@ from smartdownloader.convert import (
     VIDEO_QUALITY_CHOICES,
     ConvertError,
     ConvertJob,
+    clip_bounds,
     convert_sources,
     encode_from_labels,
     qmin_choices,
@@ -162,6 +163,9 @@ class App(ctk.CTk):
         self._audio_times_touched = False
         self._audio_folder_custom = False
         self._convert_source = ""
+        self._convert_probe_token = 0
+        self._convert_duration: float | None = None
+        self._convert_times_touched = False
         self._last_progress: Progress | None = None
         self._ffmpeg_status: tuple[str, bool] | None = None
         self._history_placeholder = True
@@ -971,6 +975,8 @@ class App(ctk.CTk):
         ctk.CTkLabel(
             card,
             text="Choose a video, or a folder of videos, and a folder for the MPEG-2 files. "
+            "Set a start and end to convert one part of each video, such as a one-minute segment. "
+            "A blank end uses the end of the video. "
             "The preset writes a 720×480 program stream there, with the preset name in the file. "
             "Videos saved directly in the source folder are converted, and converted files already "
             "there are kept. "
@@ -999,8 +1005,35 @@ class App(ctk.CTk):
             side="left", padx=(8, 0)
         )
 
-        ctk.CTkLabel(card, text="Preset", font=self.font_body).grid(
+        ctk.CTkLabel(card, text="Start", font=self.font_body).grid(
             row=3, column=0, sticky="w", padx=(16, 0), pady=4
+        )
+        self.convert_start_var = tk.StringVar(value="0:00")
+        start_entry = ctk.CTkEntry(
+            card, textvariable=self.convert_start_var, width=110, font=self.font_body, placeholder_text="0:00"
+        )
+        start_entry.grid(row=3, column=1, sticky="w", padx=(8, 12), pady=4)
+        start_entry.bind("<KeyRelease>", self._on_convert_time_edited)
+        ctk.CTkLabel(card, text="End", font=self.font_body).grid(row=3, column=2, sticky="e", padx=(0, 8))
+        end_row = ctk.CTkFrame(card, fg_color="transparent")
+        end_row.grid(row=3, column=3, sticky="ew", padx=(0, 16), pady=4)
+        self.convert_end_var = tk.StringVar(value="")
+        end_entry = ctk.CTkEntry(
+            end_row, textvariable=self.convert_end_var, width=110, font=self.font_body, placeholder_text="end"
+        )
+        end_entry.pack(side="left")
+        end_entry.bind("<KeyRelease>", self._on_convert_time_edited)
+        self.convert_length = ctk.CTkLabel(
+            end_row,
+            text="",
+            font=self.font_small,
+            text_color=self._ui.muted,
+            anchor="w",
+        )
+        self.convert_length.pack(side="left", padx=(12, 0))
+
+        ctk.CTkLabel(card, text="Preset", font=self.font_body).grid(
+            row=4, column=0, sticky="w", padx=(16, 0), pady=4
         )
         self.convert_preset_var = tk.StringVar(value=RETRO_TV)
         ctk.CTkOptionMenu(
@@ -1010,7 +1043,7 @@ class App(ctk.CTk):
             width=180,
             font=self.font_body,
             command=self._on_convert_preset,
-        ).grid(row=3, column=1, sticky="w", padx=(8, 12), pady=4)
+        ).grid(row=4, column=1, sticky="w", padx=(8, 12), pady=4)
         self.convert_preset_hint = ctk.CTkLabel(
             card,
             text=self._preset_blurb(RETRO_TV),
@@ -1020,10 +1053,10 @@ class App(ctk.CTk):
             justify="left",
             wraplength=460,
         )
-        self.convert_preset_hint.grid(row=3, column=2, columnspan=2, sticky="w", padx=(0, 16), pady=4)
+        self.convert_preset_hint.grid(row=4, column=2, columnspan=2, sticky="w", padx=(0, 16), pady=4)
 
         ctk.CTkLabel(card, text="Quality", font=self.font_body).grid(
-            row=4, column=0, sticky="w", padx=(16, 0), pady=4
+            row=5, column=0, sticky="w", padx=(16, 0), pady=4
         )
         self.convert_quality_var = tk.StringVar(value=KEEP_SOURCE_BITRATE)
         self.convert_quality = ctk.CTkOptionMenu(
@@ -1034,9 +1067,9 @@ class App(ctk.CTk):
             font=self.font_body,
             command=self._on_convert_quality,
         )
-        self.convert_quality.grid(row=4, column=1, sticky="w", padx=(8, 12), pady=4)
+        self.convert_quality.grid(row=5, column=1, sticky="w", padx=(8, 12), pady=4)
         ctk.CTkLabel(card, text="Smallest q", font=self.font_body).grid(
-            row=4, column=2, sticky="w", padx=(8, 0), pady=4
+            row=5, column=2, sticky="w", padx=(8, 0), pady=4
         )
         self.convert_qmin_var = tk.StringVar(value="2")
         self.convert_qmin = ctk.CTkOptionMenu(
@@ -1046,10 +1079,10 @@ class App(ctk.CTk):
             width=120,
             font=self.font_body,
         )
-        self.convert_qmin.grid(row=4, column=3, sticky="w", padx=(8, 16), pady=4)
+        self.convert_qmin.grid(row=5, column=3, sticky="w", padx=(8, 16), pady=4)
 
         ctk.CTkLabel(card, text="Max rate", font=self.font_body).grid(
-            row=5, column=0, sticky="w", padx=(16, 0), pady=4
+            row=6, column=0, sticky="w", padx=(16, 0), pady=4
         )
         self.convert_max_rate_var = tk.StringVar(value=MAX_RATE_CHOICES[0][0])
         self.convert_max_rate = ctk.CTkOptionMenu(
@@ -1059,16 +1092,16 @@ class App(ctk.CTk):
             width=140,
             font=self.font_body,
         )
-        self.convert_max_rate.grid(row=5, column=1, sticky="w", padx=(8, 12), pady=4)
+        self.convert_max_rate.grid(row=6, column=1, sticky="w", padx=(8, 12), pady=4)
         ctk.CTkLabel(card, text="Audio", font=self.font_body).grid(
-            row=5, column=2, sticky="w", padx=(8, 0), pady=4
+            row=6, column=2, sticky="w", padx=(8, 0), pady=4
         )
         ctk.CTkLabel(
             card,
             text="MP2, 48 kHz, stereo, 192 kb/s",
             font=self.font_body,
             anchor="w",
-        ).grid(row=5, column=3, sticky="w", padx=(8, 16), pady=4)
+        ).grid(row=6, column=3, sticky="w", padx=(8, 16), pady=4)
         ctk.CTkLabel(
             card,
             text="Keep the same quality / bitrate matches the source video rate. "
@@ -1079,22 +1112,22 @@ class App(ctk.CTk):
             anchor="w",
             justify="left",
             wraplength=740,
-        ).grid(row=6, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 2))
+        ).grid(row=7, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 2))
 
         ctk.CTkLabel(card, text="Output folder", font=self.font_body).grid(
-            row=7, column=0, sticky="w", padx=(16, 0), pady=4
+            row=8, column=0, sticky="w", padx=(16, 0), pady=4
         )
         self.convert_output_dir_var = tk.StringVar(value=self.settings.convert_output_dir)
         output_entry = ctk.CTkEntry(card, textvariable=self.convert_output_dir_var, font=self.font_body)
-        output_entry.grid(row=7, column=1, columnspan=2, sticky="ew", padx=(8, 8), pady=4)
+        output_entry.grid(row=8, column=1, columnspan=2, sticky="ew", padx=(8, 8), pady=4)
         output_entry.bind("<FocusOut>", self._on_convert_output_dir_edited)
         output_entry.bind("<Return>", self._on_convert_output_dir_edited)
         ctk.CTkButton(card, text="Browse", width=90, command=self._browse_convert_output).grid(
-            row=7, column=3, sticky="w", padx=(0, 16), pady=4
+            row=8, column=3, sticky="w", padx=(0, 16), pady=4
         )
 
         ctk.CTkLabel(card, text="Output", font=self.font_body).grid(
-            row=8, column=0, sticky="nw", padx=(16, 0), pady=4
+            row=9, column=0, sticky="nw", padx=(16, 0), pady=4
         )
         self.convert_output = ctk.CTkLabel(
             card,
@@ -1105,10 +1138,10 @@ class App(ctk.CTk):
             justify="left",
             wraplength=620,
         )
-        self.convert_output.grid(row=8, column=1, columnspan=3, sticky="ew", padx=(8, 16), pady=4)
+        self.convert_output.grid(row=9, column=1, columnspan=3, sticky="ew", padx=(8, 16), pady=4)
 
         actions = ctk.CTkFrame(card, fg_color="transparent")
-        actions.grid(row=9, column=0, columnspan=4, sticky="ew", padx=16, pady=(4, 4))
+        actions.grid(row=10, column=0, columnspan=4, sticky="ew", padx=16, pady=(4, 4))
         self.convert_button = ctk.CTkButton(
             actions,
             text="Convert",
@@ -1125,7 +1158,7 @@ class App(ctk.CTk):
             anchor="w",
             height=18,
         )
-        self.convert_error.grid(row=10, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 10))
+        self.convert_error.grid(row=11, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 10))
         self._apply_quality_mode(KEEP_SOURCE_BITRATE)
         self._show_convert_output(self._convert_source)
 
@@ -1231,12 +1264,69 @@ class App(ctk.CTk):
         self.convert_output.configure(text="Choose a folder for the converted videos.")
 
     def _apply_convert_source(self, path: str) -> None:
+        changed = os.path.normcase(path) != os.path.normcase(self._convert_source)
         self._convert_source = path
         if hasattr(self, "convert_video_var"):
             self.convert_video_var.set(path)
         self._show_convert_output(path)
         if hasattr(self, "convert_error"):
             self.convert_error.configure(text="")
+        if not changed or not hasattr(self, "convert_start_var"):
+            return
+        self._convert_times_touched = False
+        self._convert_duration = None
+        self.convert_start_var.set("0:00")
+        self.convert_end_var.set("")
+        if path and os.path.isdir(path):
+            self.convert_length.configure(text="These times apply to each video.")
+            return
+        if path and os.path.isfile(path):
+            self.convert_length.configure(text="Reading the length…")
+            self._convert_probe_token += 1
+            self._probe_convert_length(path, self._convert_probe_token)
+            return
+        self.convert_length.configure(text="")
+
+    def _on_convert_time_edited(self, _event: object = None) -> None:
+        self._convert_times_touched = True
+
+    def _probe_convert_length(self, path: str, token: int) -> None:
+        ffmpeg = ffmpeg_path()
+
+        def run() -> None:
+            seconds: float | None = None
+            error = ""
+            if not ffmpeg:
+                error = "FFmpeg is required to read the length of the video."
+            else:
+                try:
+                    seconds = probe_duration(path, ffmpeg)
+                except Exception as exc:
+                    error = str(exc)
+            if not self._closing:
+                self.events.put(("convert_info", (token, path, seconds, error)))
+
+        threading.Thread(target=run, name="convert-probe", daemon=True).start()
+
+    def _apply_convert_info(self, payload: object) -> None:
+        if not isinstance(payload, tuple) or len(payload) != 4 or not hasattr(self, "convert_length"):
+            return
+        token, path, seconds, error = payload
+        if token != self._convert_probe_token or os.path.normcase(str(path)) != os.path.normcase(self._convert_source):
+            return
+        if not os.path.isfile(self._convert_source):
+            return
+        if not isinstance(seconds, (int, float)) or seconds <= 0:
+            self._convert_duration = None
+            self.convert_length.configure(text="Length unavailable")
+            if error and hasattr(self, "convert_error"):
+                self.convert_error.configure(text=str(error))
+            return
+        self._convert_duration = float(seconds)
+        self.convert_length.configure(text=f"Length {format_time(float(seconds))}")
+        if not self._convert_times_touched:
+            self.convert_start_var.set("0:00")
+            self.convert_end_var.set(format_time(float(seconds)))
 
     def _on_convert_video_edited(self, _event: object = None) -> None:
         if not hasattr(self, "convert_video_var"):
@@ -1336,11 +1426,45 @@ class App(ctk.CTk):
             self.convert_error.configure(text=str(exc))
             return None
 
-    def _convert_job(self, source: str, output: str, encode: tuple[int, int, str, str]) -> ConvertJob:
+    def _read_convert_range(self) -> tuple[float, float | None] | None:
+        start = parse_time(self.convert_start_var.get().strip() or "0")
+        if start is None:
+            self.convert_error.configure(text="Start must be a time such as 0:00 or 1:30.")
+            return None
+        end_text = self.convert_end_var.get().strip()
+        stop: float | None
+        if not end_text:
+            stop = None
+        else:
+            stop = parse_time(end_text)
+            if stop is None:
+                self.convert_error.configure(text="End must be a time such as 1:30 or 1:02:03.")
+                return None
+        path = self.convert_video_var.get().strip()
+        duration = self._convert_duration if path and os.path.isfile(path) else None
+        if duration is not None and stop is not None and stop > duration + 0.05:
+            self.convert_error.configure(
+                text=f"End is past the end of the video ({format_time(duration)})."
+            )
+            return None
+        try:
+            return clip_bounds(start, stop, duration)
+        except ConvertError as exc:
+            self.convert_error.configure(text=str(exc))
+            return None
+
+    def _convert_job(
+        self,
+        source: str,
+        output: str,
+        encode: tuple[int, int, str, str],
+        clip: tuple[float, float | None],
+    ) -> ConvertJob:
         quantizer, qmin, max_rate, audio_bitrate = encode
         preset = self.convert_preset_var.get()
         if preset not in CONVERT_PRESETS:
             preset = RETRO_TV
+        start, stop = clip
         return ConvertJob(
             source,
             output,
@@ -1351,6 +1475,8 @@ class App(ctk.CTk):
             max_rate,
             audio_bitrate,
             self.convert_quality_var.get() == KEEP_SOURCE_BITRATE,
+            start,
+            stop,
         )
 
     def _restore_convert(self, snapshot: dict[str, object]) -> None:
@@ -1380,6 +1506,18 @@ class App(ctk.CTk):
             else:
                 self.convert_output_dir_var.set(self.settings.convert_output_dir)
             self._commit_convert_output_dir()
+        if hasattr(self, "convert_start_var"):
+            self._convert_times_touched = bool(snapshot.get("convert_times_touched"))
+            start = snapshot.get("convert_start")
+            end = snapshot.get("convert_end")
+            if isinstance(start, str):
+                self.convert_start_var.set(start)
+            if isinstance(end, str):
+                self.convert_end_var.set(end)
+            duration = snapshot.get("convert_duration")
+            self._convert_duration = float(duration) if isinstance(duration, (int, float)) and duration > 0 else None
+            if self._convert_duration and os.path.isfile(self.convert_video_var.get().strip()):
+                self.convert_length.configure(text=f"Length {format_time(self._convert_duration)}")
         self._show_convert_output(self.convert_video_var.get().strip())
 
     def _on_convert(self) -> None:
@@ -1401,6 +1539,9 @@ class App(ctk.CTk):
         encode = self._read_convert_encode()
         if encode is None:
             return
+        clip = self._read_convert_range()
+        if clip is None:
+            return
         if not ffmpeg_path():
             self.convert_error.configure(text="FFmpeg is required to convert the video.")
             return
@@ -1420,7 +1561,7 @@ class App(ctk.CTk):
             if not replace_ok:
                 return
         self._apply_convert_source(path)
-        self._enqueue_convert([self._convert_job(path, output, encode)])
+        self._enqueue_convert([self._convert_job(path, output, encode, clip)])
 
     def _queue_convert_folder(self, folder: str) -> None:
         preset = self.convert_preset_var.get()
@@ -1429,6 +1570,9 @@ class App(ctk.CTk):
             return
         encode = self._read_convert_encode()
         if encode is None:
+            return
+        clip = self._read_convert_range()
+        if clip is None:
             return
         if not ffmpeg_path():
             self.convert_error.configure(text="FFmpeg is required to convert the video.")
@@ -1454,7 +1598,7 @@ class App(ctk.CTk):
                 output = os.path.join(output_folder, f"{stem} {number}.mpg")
                 number += 1
             used.add(os.path.normcase(output))
-            job = self._convert_job(source, output, encode)
+            job = self._convert_job(source, output, encode, clip)
             jobs.append(job)
             if os.path.exists(output):
                 existing.append(job)
@@ -1490,6 +1634,9 @@ class App(ctk.CTk):
             detail = KEEP_SOURCE_BITRATE
         else:
             detail = f"q {job.quantizer}, smallest q {job.qmin}, max {job.max_rate}, audio {job.audio_bitrate}"
+        if job.start > 0 or job.stop is not None:
+            end = format_time(job.stop) if job.stop is not None else "the end"
+            detail = f"{detail}, {format_time(job.start)} to {end}"
         if len(jobs) == 1:
             self._log(f"Queued convert: {job.title} ({detail})")
         else:
@@ -2089,6 +2236,8 @@ class App(ctk.CTk):
             self._show_confirm(payload)
         elif kind == "audio_info":
             self._apply_audio_info(payload)
+        elif kind == "convert_info":
+            self._apply_convert_info(payload)
         elif kind == "ffmpeg":
             text, ok = payload  # type: ignore[misc]
             self._ffmpeg_status = (str(text), bool(ok))
@@ -2425,6 +2574,10 @@ class App(ctk.CTk):
                 if hasattr(self, "convert_output_dir_var")
                 else self.settings.convert_output_dir
             ),
+            "convert_start": self.convert_start_var.get() if hasattr(self, "convert_start_var") else "0:00",
+            "convert_end": self.convert_end_var.get() if hasattr(self, "convert_end_var") else "",
+            "convert_times_touched": self._convert_times_touched,
+            "convert_duration": self._convert_duration,
         }
 
     def _restore_view(self, snapshot: dict[str, object]) -> None:

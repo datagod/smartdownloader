@@ -1833,6 +1833,31 @@ Input #0, mov, from 'clip.mp4':
             [silent_command[index + 1] for index, item in enumerate(silent_command) if item == "-map"],
             ["[v]", "1:a:0"],
         )
+        self.assertNotIn("-ss", with_audio)
+        self.assertNotIn("-t", with_audio)
+        clip = retro_tv_command(
+            "ffmpeg",
+            "in.mp4",
+            "out.mpg",
+            has_audio=True,
+            start=60,
+            stop=120,
+        )
+        self.assertEqual(clip[clip.index("-ss") + 1], "60.000")
+        self.assertEqual(clip[clip.index("-t") + 1], "60.000")
+        self.assertLess(clip.index("-ss"), clip.index("-i"))
+        self.assertLess(clip.index("-t"), clip.index("-i"))
+        from smartdownloader.convert import clip_bounds
+
+        self.assertEqual(clip_bounds(0, None, 90), (0.0, None))
+        self.assertEqual(clip_bounds(0, 90, 90), (0.0, None))
+        self.assertEqual(clip_bounds(60, 120, 180), (60.0, 120.0))
+        self.assertEqual(clip_bounds(60, None, 90), (60.0, 90.0))
+        self.assertEqual(clip_bounds(60, 120, None), (60.0, 120.0))
+        with self.assertRaises(ConvertError):
+            clip_bounds(120, 130, 90)
+        with self.assertRaises(ConvertError):
+            clip_bounds(80, 60, 90)
 
         with tempfile.TemporaryDirectory() as root:
             source = os.path.join(root, "NES-Super_Mario_Bros._3.mp4")

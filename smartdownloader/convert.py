@@ -196,6 +196,36 @@ class ConvertJob:
     max_rate: str = DEFAULT_MAX_RATE
     audio_bitrate: str = DEFAULT_AUDIO_RATE
     match_source_bitrate: bool = False
+    start: float = 0.0
+    stop: float | None = None
+
+
+def clip_bounds(
+    start: float,
+    stop: float | None,
+    duration: float | None,
+) -> tuple[float, float | None]:
+    """Fit a start and end inside the video.
+
+    ``stop`` None means the end of the video. A range that covers the whole
+    video returns ``(0.0, None)`` so the encode reads the file as it is.
+    """
+
+    begin = 0.0 if start <= 0 else float(start)
+    end = None if stop is None else float(stop)
+    if duration is not None and duration > 0:
+        if begin >= duration:
+            raise ConvertError(f"Start is past the end of the video ({format_time(duration)}).")
+        if end is None or end > duration:
+            end = duration
+    if end is not None and end <= begin:
+        raise ConvertError("End has to be after the start.")
+    covers_file = begin <= 0.0005 and (
+        end is None or (duration is not None and duration > 0 and end >= duration - 0.05)
+    )
+    if covers_file:
+        return 0.0, None
+    return begin, end
 
 
 def matched_video_kbps(info: SourceInfo, path: str = "") -> int:
@@ -402,6 +432,8 @@ def retro_tv_command(
     audio_bitrate: str = DEFAULT_AUDIO_RATE,
     video_bitrate: str | None = None,
     preset: str = RETRO_TV,
+    start: float = 0.0,
+    stop: float | None = None,
 ) -> list[str]:
     """FFmpeg command for one Retro_TV program stream.
 
@@ -425,9 +457,12 @@ def retro_tv_command(
         "pipe:1",
         "-nostats",
         "-y",
-        "-i",
-        source,
     ]
+    if start > 0.0005:
+        command.extend(["-ss", f"{start:.3f}"])
+    if stop is not None and stop > start:
+        command.extend(["-t", f"{stop - start:.3f}"])
+    command.extend(["-i", source])
     if not has_audio:
         command.extend(["-f", "lavfi", "-i", _SILENT_AUDIO])
     if video_bitrate:
@@ -564,6 +599,7 @@ def convert_video(
     video_bitrate = None
     if job.match_source_bitrate:
         video_bitrate = f"{matched_video_kbps(info, job.source)}k"
+    start, stop = clip_bounds(job.start, job.stop, info.duration)
     command = retro_tv_command(
         ffmpeg,
         job.source,
@@ -575,8 +611,15 @@ def convert_video(
         audio_bitrate=DEFAULT_AUDIO_RATE,
         video_bitrate=video_bitrate,
         preset=job.preset,
+        start=start,
+        stop=stop,
     )
-    total = info.duration if info.duration and info.duration > 0 else 0.0
+    if stop is None:
+        total = info.duration if info.duration and info.duration > 0 else 0.0
+        if start > 0 and total:
+            total = max(0.0, total - start)
+    else:
+        total = max(0.0, stop - start)
     _emit_convert(on_progress, job, 0.0, "Starting", 0.0, total)
     try:
         proc = subprocess.Popen(
@@ -746,6 +789,9 @@ def run_convert_job(
         note = _fit_note(job.preset, info.aspect)
         if note:
             notes.append(note)
+    if job.start > 0 or job.stop is not None:
+        end = format_time(job.stop) if job.stop is not None else "the end"
+        notes.append(f"From {format_time(job.start)} to {end}.")
     if job.match_source_bitrate and info is not None:
         try:
             video_kbps = matched_video_kbps(info, job.source)
